@@ -173,15 +173,64 @@ def read_points(grib_bytes, points):
     return out
 
 
+def probe(url):
+    """Sprawdza, czy plik istnieje. Zwraca (kod HTTP albo opis błędu, adres końcowy).
+
+    requests.head() domyślnie NIE podąża za przekierowaniami, więc samo przekierowanie po stronie
+    serwera (301/302/307) wyglądało jak „brak pliku”. Tu: HEAD z przekierowaniami, a gdy HEAD nie
+    da 200 — GET (strumieniowo, bez pobierania treści), tak jak pobiera właściwy skrypt.
+    """
+    status, final = None, url
+    try:
+        r = requests.head(url, headers=HEADERS, timeout=30, allow_redirects=True)
+        status, final = r.status_code, r.url
+        if status == 200:
+            return status, final
+    except Exception as e:
+        status = type(e).__name__
+    try:
+        with requests.get(url, headers=HEADERS, timeout=30, stream=True, allow_redirects=True) as r:
+            code, final = r.status_code, r.url
+        return (code if code == 200 else f"HEAD {status} / GET {code}"), final
+    except Exception as e:
+        return f"HEAD {status} / GET {type(e).__name__}", final
+
+
+def diagnose_listing(run):
+    """Przy niepowodzeniu: co jest w katalogu zmiennej na serwerze (do logu — brak sekretów)."""
+    import re
+    for v in ESSENTIAL:
+        url = f"{BASE}/{run:%H}/{v}/"
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=60, allow_redirects=True)
+            names = re.findall(r'href="([^"]+)"', r.text)
+            stamps = sorted({m.group(1) for n in names
+                             for m in [re.search(r"single-level_(\d{10})_", n)] if m})
+            ours = [n for n in names if run.strftime("%Y%m%d%H") in n and f"_{STEPS[-1]:03d}_" in n]
+            print(f"  [diagnoza] {v}: katalog {r.status_code}, plików {len(names)}, "
+                  f"przebiegi w katalogu: {stamps or 'brak'}, "
+                  f"plik kroku {STEPS[-1]} naszego przebiegu: {'jest' if ours else 'BRAK'}"
+                  + ("" if r.url == url else f", przekierowanie → {r.url}"), flush=True)
+            if not stamps and names:
+                print(f"  [diagnoza] {v}: przykładowe nazwy: {names[:5]}", flush=True)
+        except Exception as e:
+            print(f"  [diagnoza] {v}: błąd listingu {type(e).__name__}: {str(e)[:150]}", flush=True)
+
+
 def wait_for_run(run, minutes):
     """Czeka aż pojawi się ostatni krok T_2M i TOT_PREC (przebieg bywa publikowany z opóźnieniem)."""
-    probes = [file_url(run, v, STEPS[-1]) for v in ESSENTIAL]
+    probes = [(v, file_url(run, v, STEPS[-1])) for v in ESSENTIAL]
     deadline = time.time() + minutes * 60
+    last_report = None
     while True:
-        try:
-            ok = all(requests.head(u, headers=HEADERS, timeout=30).status_code == 200 for u in probes)
-        except Exception:
-            ok = False
+        results = [(v, u, *probe(u)) for v, u in probes]
+        ok = all(code == 200 for _, _, code, _ in results)
+        report = [(v, code) for v, _, code, _ in results]
+        if report != last_report:          # w logu tylko zmiany, żeby nie zalewać go co 3 min
+            for v, u, code, final in results:
+                redirect = "" if final == u else f" (przekierowanie → {final})"
+                print(f"  sonda {v}@{STEPS[-1]}: {code}{redirect}", flush=True)
+            last_report = report
         if ok:
             return True
         if time.time() >= deadline:
@@ -200,6 +249,7 @@ def main():
         print(f"Już zarchiwizowane: {out_path} — pomijam.")
         return
     if not wait_for_run(run, wait_minutes):
+        diagnose_listing(run)
         sys.exit("Przebieg nie jest kompletny na serwerze DWD (albo już został nadpisany nowszym). "
                  "Uruchom ponownie później; starszych niż ~1 doba przebiegów nie da się pobrać.")
 
