@@ -1,48 +1,55 @@
 """
 Archiwizacja deterministycznego ICON-EU (DWD) dla wybranych punktów (stacje IMGW + miasta).
 
-Po co: DWD trzyma w otwartych danych tylko NAJNOWSZY przebieg każdej godziny (w katalogu 00/
-jest teraz tylko dzisiejszy przebieg 00Z, wczorajszy już nie istnieje). Nie da się więc odtworzyć
-starych prognoz ICON-EU wstecz — historia powstaje tylko, jeśli ją zapisujemy na bieżąco. Ten
-skrypt co przebieg (00/06/12/18Z) zapisuje prognozę ICON-EU dla naszych punktów do repo, żeby
-po sezonie można było porównać ICON-EU i GEFS z obserwacjami IMGW (i zdecydować, czy ICON-EU
-dokładać jako drugie źródło).
+Po co: DWD trzyma w otwartych danych tylko ~8 ostatnich przebiegów (ok. doby). Historia powstaje
+tylko, jeśli ją zapisujemy na bieżąco. Skrypt co przebieg (00/06/12/18Z) zapisuje prognozę ICON-EU
+dla naszych punktów do repo, żeby po sezonie porównać ICON-EU i GEFS z obserwacjami IMGW.
+
+ZMIANA FEEDU (grudzień 2026): DWD wyłączył po 30.11.2026 stare ścieżki (weather/nwp/icon-eu/grib/…,
+siatka regular-lat-lon, pliki .bz2). Teraz jest tylko:
+    https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p/<PARAM>/r/<RRRR-MM-DDTGG:00>/s/PT<HHH>H00M.grib2
+— siatka NATYWNA (trójkątna, ikosaedryczna, 768 608 komórek), pliki GRIB2 bez bz2 (pakowanie CCSDS),
+parametry wielkimi literami, jeden plik = jedna zmienna + jeden krok. Współrzędne komórek bierzemy
+z pól CLAT/CLON (krok PT000H00M tego samego przebiegu), najbliższy węzeł liczymy sami (numpy).
+Zmiennej VIS już nie ma (nie była u nas używana).
 
 Użycie:
     python archive_icon_eu.py                  # przebieg wyliczony z aktualnego czasu
-    python archive_icon_eu.py "2026-10-06 00"  # konkretny przebieg (UTC; tylko z ostatniej doby!)
+    python archive_icon_eu.py "2026-12-10 00"  # konkretny przebieg (UTC; tylko z ostatniej doby!)
+    python archive_icon_eu.py --probe          # tylko diagnostyka feedu (listingi, nazwy), bez archiwizacji
 
-Wynik: icon_archive/{RRRR-MM-DD}_{GG}z.json.gz — jedna paczka na przebieg. Struktura:
+Wynik: icon_archive/{RRRR-MM-DD}_{GG}z.json.gz — jedna paczka na przebieg. Struktura (jak dotąd):
     {"model", "run", "steps": [0,3,...,72], "units": {zmienna: jednostka},
      "points": [{id, name, lat, lon, grid_lat, grid_lon, dist_km}],
      "data": {zmienna: [[wartość dla kroku 0, 3, ...] dla punktu 0, ... punktu 1, ...]},
-     "missing": ["zmienna@krok", ...]}
-Wartości są SUROWE (K, kg/m2 = mm, m, m/s). Pola opadowe (tot_prec, snow_gsp, snow_con) to
-SUMY OD STARTU przebiegu — dobowy opad = różnica między krokami. null = brak pliku/wartości.
+     "missing": ["zmienna@krok", ...], "feed": "v1-native"}
+Wartości SUROWE (K, kg/m2 = mm, m, m/s). Pola opadowe (tot_prec, snow_gsp, snow_con) to SUMY OD
+STARTU przebiegu — dobowy opad = różnica między krokami. null = brak pliku/wartości.
+UWAGA: od 12.2026 węzły to komórki siatki natywnej (grid_lat/grid_lon inne niż w starych paczkach).
 
-Zmienne: t_2m, tmin_2m, tmax_2m, tot_prec (opad całkowity), snow_gsp + snow_con (opad śniegu,
-równoważnik wodny: wielkoskalowy + konwekcyjny), h_snow (wysokość pokrywy), u_10m, v_10m,
-vmax_10m (porywy). Znaczenie tmin/tmax/vmax (okno uśredniania) sprawdzimy przy weryfikacji —
-dlatego zapisujemy surowe wartości.
+Zmienne: t_2m, tmin_2m, tmax_2m, tot_prec, snow_gsp + snow_con, h_snow, u_10m, v_10m, vmax_10m.
+Nazwy w DWD v1 są wielkimi literami; jeśli któraś zmienna nie istnieje w nowym feedzie, trafia do
+"missing" (paczka powstaje, jeśli są ESSENTIAL), a --probe / diagnoza w logu pokaże listę parametrów.
 
-Wymaga: pip install eccodes requests
+Wymaga: pip install eccodes numpy requests  (eccodes z obsługą CCSDS/AEC — 2.3x+)
 """
-import bz2
 import gzip
 import json
 import os
+import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 
+import numpy as np
 import requests
 
-BASE = "https://opendata.dwd.de/weather/nwp/icon-eu/grib"
-FILE_FMT = "icon-eu_europe_regular-lat-lon_single-level_{stamp}_{step:03d}_{VAR}.grib2.bz2"
-HEADERS = {"User-Agent": "SWWF-archive/1.0 (research; GitHub Actions)"}
+BASE = "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu"
+HEADERS = {"User-Agent": "SWWF-archive/2.0 (research; GitHub Actions)"}
 
-VARS = {  # zmienna (nazwa katalogu DWD) -> jednostka surowych wartości
+VARS = {  # zmienna (małymi, jak w paczkach) -> jednostka surowych wartości; parametr DWD = .upper()
     "t_2m": "K",
     "tmin_2m": "K",
     "tmax_2m": "K",
@@ -58,6 +65,7 @@ ESSENTIAL = ("t_2m", "tot_prec")        # bez tych dwóch paczka jest bezwartoś
 STEPS = list(range(0, 73, 3))           # 0..72 h co 3 h (opady są sumami — wystarczy)
 WORKERS = 8
 OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon_archive")
+RUN_COLON = ["%3A", ":"]                # zapis dwukropka w ścieżce przebiegu; wybieramy działający
 
 # (id, nazwa, szerokość, długość) — współrzędne przybliżone; siatka ICON-EU ma ~6 km, więc
 # błąd rzędu kilku km nie ma znaczenia. Nazwy polskich stacji = nazwy z danych synop IMGW,
@@ -112,14 +120,16 @@ POINTS = [
 
 def parse_run(argv):
     """Przebieg z argumentu albo wyliczony: najnowszy 00/06/12/18Z, który już powinien być gotowy."""
-    if len(argv) > 1 and argv[1].strip():
-        text = argv[1].strip()
+    args = [a for a in argv[1:] if not a.startswith("--")]
+    if args and args[0].strip():
+        text = args[0].strip()
+        run = None
         for fmt in ("%Y-%m-%d %H", "%Y-%m-%d %H:%M"):
             try:
                 run = datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
                 break
             except ValueError:
-                run = None
+                pass
         if run is None or run.hour not in (0, 6, 12, 18):
             sys.exit('Zły przebieg. Oczekiwany: "RRRR-MM-DD GG" (UTC), GG = 00, 06, 12 lub 18.')
         return run
@@ -128,13 +138,18 @@ def parse_run(argv):
     return t.replace(hour=t.hour // 6 * 6, minute=0, second=0, microsecond=0)
 
 
-def file_url(run, var, step):
-    name = FILE_FMT.format(stamp=run.strftime("%Y%m%d%H"), step=step, VAR=var.upper())
-    return f"{BASE}/{run:%H}/{var}/{name}"
+def run_dir(run, colon):
+    return f"{BASE}/p/{{param}}/r/{run:%Y-%m-%dT%H}{colon}00"
+
+
+def file_url(run, param, step, colon=None):
+    colon = RUN_COLON[0] if colon is None else colon
+    return f"{run_dir(run, colon).format(param=param.upper())}/s/PT{step:03d}H00M.grib2"
 
 
 def fetch_raw(url, attempts=4):
-    """Pobiera i rozpakowuje plik GRIB2. 404 -> None (pliku nie ma); inne błędy: ponawia."""
+    """Pobiera plik GRIB2. 404 -> None (pliku nie ma); inne błędy: ponawia."""
+    import bz2
     last = None
     for i in range(attempts):
         try:
@@ -142,18 +157,22 @@ def fetch_raw(url, attempts=4):
             if r.status_code == 404:
                 return None
             r.raise_for_status()
-            return bz2.decompress(r.content)
-        except Exception as e:  # sieć, zerwane połączenie, uszkodzone bz2
+            data = r.content
+            if data[:3] == b"BZh":          # gdyby DWD jednak spakował bz2
+                data = bz2.decompress(data)
+            elif data[:2] == b"\x1f\x8b":
+                data = gzip.decompress(data)
+            if data[:4] != b"GRIB":
+                raise RuntimeError(f"to nie jest GRIB (początek: {data[:8]!r})")
+            return data
+        except Exception as e:  # sieć, zerwane połączenie, uszkodzony plik
             last = e
             time.sleep(2 * (i + 1))
     raise RuntimeError(f"{url}: {last}")
 
 
-def read_points(grib_bytes, points):
-    """Wartości z najbliższych węzłów siatki dla wszystkich punktów naraz.
-
-    Zwraca listę (wartość|None, szer. węzła, dł. węzła, odległość km) w kolejności punktów.
-    """
+def decode_values(grib_bytes):
+    """Cała tablica wartości pola (1-D, po komórkach siatki) jako float64 z NaN w miejscu braków."""
     import eccodes
     gid = eccodes.codes_new_from_message(grib_bytes)
     try:
@@ -161,121 +180,179 @@ def read_points(grib_bytes, points):
             missing = float(eccodes.codes_get(gid, "missingValue"))
         except Exception:
             missing = 9999.0
-        found = eccodes.codes_grib_find_nearest_multiple(
-            gid, False, [p[2] for p in points], [p[3] for p in points])
+        vals = np.asarray(eccodes.codes_get_values(gid), dtype="float64")
     finally:
         eccodes.codes_release(gid)
-    out = []
-    for f in found:
-        v = f["value"]
-        ok = v is not None and v == v and abs(v - missing) > 1e-6 and abs(v) < 1e8
-        out.append((float(v) if ok else None, f["lat"], f["lon"], f["distance"]))
-    return out
+    bad = ~np.isfinite(vals) | (np.abs(vals - missing) < 1e-6) | (np.abs(vals) > 1e8)
+    vals[bad] = np.nan
+    return vals
+
+
+def to_degrees(a):
+    """CLAT/CLON w ICON bywają w radianach; domena EU ma szerokości 29-70°, więc |max|>6,3 = stopnie."""
+    return np.degrees(a) if np.nanmax(np.abs(a)) <= 6.4 else a
+
+
+def unit_vectors(lat, lon):
+    la, lo = np.radians(lat), np.radians(lon)
+    return np.stack([np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)], axis=-1)
+
+
+class Grid:
+    """Węzły siatki natywnej ICON-EU i mapowanie naszych punktów na najbliższe komórki."""
+
+    def __init__(self, clat, clon, points):
+        self.lat, self.lon = to_degrees(clat), to_degrees(clon)
+        if self.lat.shape != self.lon.shape:
+            raise RuntimeError(f"CLAT/CLON mają różne rozmiary: {self.lat.shape} vs {self.lon.shape}")
+        ok = np.isfinite(self.lat) & np.isfinite(self.lon)
+        vec = unit_vectors(np.where(ok, self.lat, 0.0), np.where(ok, self.lon, 0.0))
+        vec[~ok] = 1e9                       # komórki bez współrzędnych nigdy nie będą najbliższe
+        self.n = self.lat.size
+        self.idx, self.dist_km, self.node = [], [], []
+        for p in points:
+            d = vec @ unit_vectors(np.array(p[2]), np.array(p[3]))   # cos kąta; max = najbliższy
+            i = int(np.argmax(d))
+            ang = float(np.arccos(np.clip(d[i], -1.0, 1.0)))
+            self.idx.append(i)
+            self.dist_km.append(6371.0 * ang)
+            self.node.append((float(self.lat[i]), float(self.lon[i])))
+        self.idx = np.array(self.idx)
+
+    def sample(self, values):
+        """Wartości w naszych punktach (lista float|None); sprawdza zgodność rozmiaru siatki."""
+        if values.size != self.n:
+            raise RuntimeError(f"pole ma {values.size} komórek, siatka {self.n} — inna siatka?")
+        out = values[self.idx]
+        return [None if not np.isfinite(x) else float(x) for x in out]
+
+
+def get_grid(run, colon):
+    """Pobiera CLAT i CLON tego przebiegu (krok 0) i buduje siatkę."""
+    arrs = {}
+    for name in ("CLAT", "CLON"):
+        raw = fetch_raw(file_url(run, name, 0, colon))
+        if raw is None:
+            raise RuntimeError(f"brak pola {name} (krok PT000H00M) w przebiegu {run:%Y-%m-%d %H}Z")
+        arrs[name] = decode_values(raw)
+    g = Grid(arrs["CLAT"], arrs["CLON"], POINTS)
+    far = [(POINTS[i][0], round(d, 1)) for i, d in enumerate(g.dist_km) if d > 15]
+    print(f"  siatka: {g.n} komórek, lat {np.nanmin(g.lat):.1f}..{np.nanmax(g.lat):.1f}, "
+          f"lon {np.nanmin(g.lon):.1f}..{np.nanmax(g.lon):.1f}, "
+          f"max odległość punkt-węzeł {max(g.dist_km):.1f} km", flush=True)
+    if far:
+        print(f"  UWAGA: punkty dalej niż 15 km od węzła (poza domeną?): {far}", flush=True)
+    return g
 
 
 def probe(url):
-    """Sprawdza, czy plik istnieje. Zwraca (kod HTTP albo opis błędu, adres końcowy).
-
-    requests.head() domyślnie NIE podąża za przekierowaniami, więc samo przekierowanie po stronie
-    serwera (301/302/307) wyglądało jak „brak pliku”. Tu: HEAD z przekierowaniami, a gdy HEAD nie
-    da 200 — GET (strumieniowo, bez pobierania treści), tak jak pobiera właściwy skrypt.
-    """
-    status, final = None, url
+    """Czy plik istnieje? GET z Range 0-0 (206/200 = jest). Zwraca kod HTTP albo opis błędu."""
     try:
-        r = requests.head(url, headers=HEADERS, timeout=30, allow_redirects=True)
-        status, final = r.status_code, r.url
-        if status == 200:
-            return status, final
+        with requests.get(url, headers={**HEADERS, "Range": "bytes=0-0"}, timeout=30,
+                          stream=True, allow_redirects=True) as r:
+            return r.status_code if r.status_code in (200, 206, 404) else r.status_code
     except Exception as e:
-        status = type(e).__name__
+        return type(e).__name__
+
+
+def listing(url):
+    """Nazwy z listingu katalogu (href-y) albo (kod, None)."""
     try:
-        with requests.get(url, headers=HEADERS, timeout=30, stream=True, allow_redirects=True) as r:
-            code, final = r.status_code, r.url
-        return (code if code == 200 else f"HEAD {status} / GET {code}"), final
+        r = requests.get(url, headers=HEADERS, timeout=60, allow_redirects=True)
+        if r.status_code != 200:
+            return r.status_code, None
+        return 200, [n for n in re.findall(r'href="([^"?]+)"', r.text) if not n.startswith(("/", ".."))]
     except Exception as e:
-        return f"HEAD {status} / GET {type(e).__name__}", final
+        return type(e).__name__, None
 
 
-def diagnose_listing(run):
-    """Przy niepowodzeniu: co jest w katalogu zmiennej na serwerze (do logu — brak sekretów)."""
-    import re
-    for v in ESSENTIAL:
-        url = f"{BASE}/{run:%H}/{v}/"
-        try:
-            r = requests.get(url, headers=HEADERS, timeout=60, allow_redirects=True)
-            names = re.findall(r'href="([^"]+)"', r.text)
-            stamps = sorted({m.group(1) for n in names
-                             for m in [re.search(r"single-level_(\d{10})_", n)] if m})
-            ours = [n for n in names if run.strftime("%Y%m%d%H") in n and f"_{STEPS[-1]:03d}_" in n]
-            print(f"  [diagnoza] {v}: katalog {r.status_code}, plików {len(names)}, "
-                  f"przebiegi w katalogu: {stamps or 'brak'}, "
-                  f"plik kroku {STEPS[-1]} naszego przebiegu: {'jest' if ours else 'BRAK'}"
-                  + ("" if r.url == url else f", przekierowanie → {r.url}"), flush=True)
-            if not stamps and names:
-                print(f"  [diagnoza] {v}: przykładowe nazwy: {names[:5]}", flush=True)
-        except Exception as e:
-            print(f"  [diagnoza] {v}: błąd listingu {type(e).__name__}: {str(e)[:150]}", flush=True)
+def diagnose_listing(run=None):
+    """Diagnostyka feedu v1 (do logu — brak sekretów): parametry, przebiegi, kroki."""
+    code, params = listing(f"{BASE}/p/")
+    print(f"  [diagnoza] /weather/nwp/v1/m/icon-eu/p/: HTTP {code}, parametrów: "
+          f"{len(params) if params else 0}", flush=True)
+    if params:
+        names = sorted(p.rstrip("/") for p in params)
+        want = {v.upper() for v in VARS} | {"CLAT", "CLON"}
+        print(f"  [diagnoza] mamy: {sorted(want & set(names))}", flush=True)
+        print(f"  [diagnoza] BRAK w feedzie: {sorted(want - set(names))}", flush=True)
+        similar = [n for n in names if any(k in n for k in ("SNOW", "PREC", "T_2M", "TMIN", "TMAX", "VMAX", "U_10", "V_10"))]
+        print(f"  [diagnoza] podobne nazwy w feedzie: {similar}", flush=True)
+    code, runs = listing(f"{BASE}/p/T_2M/r/")
+    print(f"  [diagnoza] p/T_2M/r/: HTTP {code}, przebiegi: "
+          f"{[r.rstrip('/') for r in runs][-10:] if runs else 'brak'}", flush=True)
+    if runs:
+        target = None
+        if run is not None:
+            want_stamp = f"{run:%Y-%m-%dT%H}"
+            target = next((r for r in runs if want_stamp in r.replace("%3A", ":")), None)
+        target = target or runs[-1]
+        code, steps = listing(f"{BASE}/p/T_2M/r/{target}s/")
+        print(f"  [diagnoza] przebieg {target.rstrip('/')}: kroki T_2M HTTP {code}, "
+              f"{len(steps) if steps else 0} plików, ostatnie: {steps[-5:] if steps else 'brak'}", flush=True)
 
 
 def wait_for_run(run, minutes):
-    """Czeka aż pojawi się ostatni krok T_2M i TOT_PREC (przebieg bywa publikowany z opóźnieniem)."""
-    probes = [(v, file_url(run, v, STEPS[-1])) for v in ESSENTIAL]
+    """Czeka aż pojawi się ostatni krok T_2M i TOT_PREC oraz CLAT/CLON. Zwraca zapis dwukropka albo None."""
     deadline = time.time() + minutes * 60
     last_report = None
     while True:
-        results = [(v, u, *probe(u)) for v, u in probes]
-        ok = all(code == 200 for _, _, code, _ in results)
-        report = [(v, code) for v, _, code, _ in results]
-        if report != last_report:          # w logu tylko zmiany, żeby nie zalewać go co 3 min
-            for v, u, code, final in results:
-                redirect = "" if final == u else f" (przekierowanie → {final})"
-                print(f"  sonda {v}@{STEPS[-1]}: {code}{redirect}", flush=True)
-            last_report = report
-        if ok:
-            return True
+        for colon in RUN_COLON:
+            checks = [(v, file_url(run, v, STEPS[-1], colon)) for v in ESSENTIAL]
+            checks.append(("clat", file_url(run, "CLAT", 0, colon)))
+            results = [(n, probe(u)) for n, u in checks]
+            ok = all(code in (200, 206) for _, code in results)
+            report = (colon, tuple(results))
+            if report != last_report:           # w logu tylko zmiany
+                print(f"  sondy (dwukropek jako '{colon}'): " +
+                      ", ".join(f"{n}: {c}" for n, c in results), flush=True)
+                last_report = report
+            if ok:
+                return colon
         if time.time() >= deadline:
-            return False
+            return None
         print("  przebieg jeszcze niekompletny na serwerze DWD — czekam 3 min...", flush=True)
         time.sleep(180)
 
 
 def main():
+    if "--probe" in sys.argv:
+        diagnose_listing(None)
+        return
     run = parse_run(sys.argv)
     wait_minutes = float(os.environ.get("ICON_WAIT_MINUTES", "60"))
     out_path = os.path.join(OUT_DIR, f"{run:%Y-%m-%d_%H}z.json.gz")
-    print(f"ICON-EU — przebieg {run:%Y-%m-%d %H}Z UTC, punktów: {len(POINTS)}, kroków: {len(STEPS)}, "
-          f"zmiennych: {len(VARS)}")
+    print(f"ICON-EU (feed v1, siatka natywna) — przebieg {run:%Y-%m-%d %H}Z UTC, punktów: {len(POINTS)}, "
+          f"kroków: {len(STEPS)}, zmiennych: {len(VARS)}")
     if os.path.exists(out_path):
         print(f"Już zarchiwizowane: {out_path} — pomijam.")
         return
-    if not wait_for_run(run, wait_minutes):
+    colon = wait_for_run(run, wait_minutes)
+    if colon is None:
         diagnose_listing(run)
-        sys.exit("Przebieg nie jest kompletny na serwerze DWD (albo już został nadpisany nowszym). "
-                 "Uruchom ponownie później; starszych niż ~1 doba przebiegów nie da się pobrać.")
+        sys.exit("Przebieg nie jest kompletny na serwerze DWD (albo już został nadpisany nowszym, "
+                 "albo zmieniła się struktura feedu — patrz [diagnoza] wyżej). "
+                 "Starszych niż ~1 doba przebiegów nie da się pobrać.")
 
+    grid = get_grid(run, colon)
     jobs = [(v, s) for v in VARS for s in STEPS]
     results = {}      # (zmienna, krok) -> lista wartości po punktach
-    grid_info = None  # (lat, lon, dystans) węzłów — z pierwszego udanego pliku
     missing = []
 
     def work(job):
         v, s = job
-        raw = fetch_raw(file_url(run, v, s))
-        return job, raw
+        raw = fetch_raw(file_url(run, v, s, colon))
+        return job, (None if raw is None else grid.sample(decode_values(raw)))
 
     done = 0
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:
         futures = [ex.submit(work, j) for j in jobs]
         for fut in as_completed(futures):
-            job, raw = fut.result()      # błąd sieci po ponowieniach przerywa całość (nic nie zapisujemy)
-            v, s = job
-            if raw is None:
-                missing.append(f"{v}@{s}")
+            job, vals = fut.result()     # błąd po ponowieniach przerywa całość (nic nie zapisujemy)
+            if vals is None:
+                missing.append(f"{job[0]}@{job[1]}")
             else:
-                vals = read_points(raw, POINTS)
-                results[job] = [x[0] for x in vals]
-                if grid_info is None:
-                    grid_info = [(x[1], x[2], x[3]) for x in vals]
+                results[job] = vals
             done += 1
             if done % 50 == 0:
                 print(f"  pobrano {done}/{len(jobs)}", flush=True)
@@ -284,9 +361,8 @@ def main():
     for v in ESSENTIAL:
         lacking = [s for s in STEPS if (v, s) not in results and s != 0]
         if lacking:
+            diagnose_listing(run)
             sys.exit(f"Brakuje kroków {lacking} zmiennej {v} — nie zapisuję niekompletnej paczki.")
-    if grid_info is None:
-        sys.exit("Brak jakichkolwiek danych.")
 
     data = {}
     for v in VARS:
@@ -299,16 +375,22 @@ def main():
                 row.append(None if x is None else round(x, 4))
             data[v].append(row)
 
+    no_var = sorted({m.split("@")[0] for m in missing if all(f"{m.split('@')[0]}@{s}" in missing for s in STEPS)})
+    if no_var:
+        print(f"UWAGA: zmienne całkowicie nieobecne w feedzie: {no_var}", flush=True)
+        diagnose_listing(run)
+
     doc = {
         "model": "icon-eu",
+        "feed": "v1-native",
         "run": run.strftime("%Y-%m-%dT%H:00Z"),
         "archived_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
         "steps": STEPS,
         "units": VARS,
         "points": [
             {"id": p[0], "name": p[1], "lat": p[2], "lon": p[3],
-             "grid_lat": round(g[0], 4), "grid_lon": round(g[1], 4), "dist_km": round(g[2], 2)}
-            for p, g in zip(POINTS, grid_info)
+             "grid_lat": round(n[0], 4), "grid_lon": round(n[1], 4), "dist_km": round(d, 2)}
+            for p, n, d in zip(POINTS, grid.node, grid.dist_km)
         ],
         "data": data,
         "missing": sorted(missing),
