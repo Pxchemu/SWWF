@@ -40,7 +40,7 @@ jobs:
           python-version: "3.12"
 
       - name: Zainstaluj biblioteki
-        run: pip install eccodes requests
+        run: pip install eccodes numpy requests
 
       - name: Pobierz i zapisz prognoze ICON-EU
         run: python archive_icon_eu.py "$ICON_RUN"
